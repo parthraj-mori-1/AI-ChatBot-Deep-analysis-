@@ -5,10 +5,9 @@ FastAPI application — agentic energy chatbot.
 
 Features:
   - Multilingual: ?language=en (default) | ?language=de
-  - Token usage tracking with daily/monthly limits
+  - Cost-based usage tracking ($4/day, $100/month hard limits)
   - Background UPSERT — never blocks the HTTP response
 """
-import asyncio
 import logging
 import uuid
 from contextlib import asynccontextmanager
@@ -18,7 +17,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
-from app.config import API_HOST, API_PORT, CORS_ORIGINS, DAILY_TOKEN_LIMIT, MONTHLY_TOKEN_LIMIT
+from app.config import (
+    API_HOST, API_PORT, CORS_ORIGINS,
+    DAILY_COST_LIMIT_USD, MONTHLY_COST_LIMIT_USD, USAGE_TIMEZONE,
+)
 from app.auth import verify_token
 from app.agent import run_agent
 from app.session import load_history, append_turn, delete_session, ping as redis_ping
@@ -28,7 +30,7 @@ from app.usage import (
     check_limits,
     record_usage,
     get_usage_summary,
-    TokenLimitExceeded,
+    BudgetLimitExceeded,
 )
 
 logging.basicConfig(
@@ -41,14 +43,18 @@ _bearer = HTTPBearer()
 
 
 # ---------------------------------------------------------------------------
-# Lifespan — startup tasks
+# Lifespan
 # ---------------------------------------------------------------------------
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     redis_ok = redis_ping()
     logger.info("Redis: %s", "OK" if redis_ok else "UNAVAILABLE (sessions disabled)")
-    ensure_table()   # create chatbot_usage_counters if not exists
+    ensure_table()
+    logger.info(
+        "Cost limits: $%.2f/day | $%.2f/month | timezone: %s",
+        DAILY_COST_LIMIT_USD, MONTHLY_COST_LIMIT_USD, USAGE_TIMEZONE,
+    )
     yield
 
 
@@ -57,13 +63,14 @@ async def lifespan(app: FastAPI):
 # ---------------------------------------------------------------------------
 
 app = FastAPI(
-    title="Energy AI Chatbot",
+    title="Energy AI Chatbot — Volt",
     description=(
         "Agentic energy analyst chatbot powered by Amazon Bedrock + DuckDuckGo.\n\n"
         "**Language support:** `?language=en` (default) | `?language=de`\n\n"
-        "**Token limits:** 1M tokens/day · 28M tokens/month (global)"
+        f"**Budget limits:** ${DAILY_COST_LIMIT_USD:.2f}/day · "
+        f"${MONTHLY_COST_LIMIT_USD:.2f}/month (global, resets in {USAGE_TIMEZONE})"
     ),
-    version="2.1.0",
+    version="2.2.0",
     lifespan=lifespan,
 )
 
@@ -92,6 +99,7 @@ class TokenUsage(BaseModel):
     input_tokens: int
     output_tokens: int
     total_tokens: int
+    cost_usd: float = Field(description="Estimated cost in USD for this request.")
 
 
 class ChatResponse(BaseModel):
@@ -110,8 +118,9 @@ class HealthResponse(BaseModel):
     redis: str
     version: str
     supported_languages: list[str]
-    daily_token_limit: int
-    monthly_token_limit: int
+    daily_cost_limit_usd: float
+    monthly_cost_limit_usd: float
+    usage_timezone: str
 
 
 # ---------------------------------------------------------------------------
@@ -123,18 +132,20 @@ async def health():
     return HealthResponse(
         status="ok",
         redis="connected" if redis_ping() else "unavailable",
-        version="2.1.0",
+        version="2.2.0",
         supported_languages=["en", "de"],
-        daily_token_limit=DAILY_TOKEN_LIMIT,
-        monthly_token_limit=MONTHLY_TOKEN_LIMIT,
+        daily_cost_limit_usd=DAILY_COST_LIMIT_USD,
+        monthly_cost_limit_usd=MONTHLY_COST_LIMIT_USD,
+        usage_timezone=USAGE_TIMEZONE,
     )
 
 
 @app.get("/usage", tags=["System"])
 async def usage(token_payload: dict = Depends(verify_token)):
     """
-    Current token usage summary — daily and monthly counters.
-    Shows totals, limits, remaining tokens, and % used.
+    Current cost usage summary — daily and monthly.
+    Shows cost in USD, limits, remaining budget, and % used.
+    Period resets are based on USAGE_TIMEZONE (default: Europe/Berlin).
     """
     return await get_usage_summary()
 
@@ -151,14 +162,14 @@ async def chat(
     token_payload: dict = Depends(verify_token),
 ):
     """
-    Send a message to the energy AI analyst.
+    Send a message to the energy AI analyst Volt.
 
     - `?language=en` — English (default, no translation overhead)
     - `?language=de` — German (translated via AWS Translate)
 
-    Token limits are enforced globally (not per user):
-    - Daily: 1,000,000 tokens
-    - Monthly: 28,000,000 tokens
+    Budget limits enforced globally (not per user):
+    - Daily:   $4.00  (resets at midnight Europe/Berlin)
+    - Monthly: $100.00 (resets on the 1st of each month)
     """
     user_id: str = token_payload.get("sub", "")
     original_question = req.question.strip()
@@ -168,12 +179,12 @@ async def chat(
         raise HTTPException(status_code=400, detail="Question cannot be empty.")
 
     # ------------------------------------------------------------------
-    # Step 1: Check token limits BEFORE running the agent (~2-5ms)
+    # Step 1: Check budget limits BEFORE running the agent (~2-5ms)
     # ------------------------------------------------------------------
     try:
         await check_limits()
-    except TokenLimitExceeded as exc:
-        logger.warning("Token limit exceeded: %s", exc.message)
+    except BudgetLimitExceeded as exc:
+        logger.warning("Budget limit exceeded: %s", exc.message)
         raise HTTPException(status_code=429, detail=exc.message)
 
     session_id = req.session_id or str(uuid.uuid4())
@@ -208,12 +219,13 @@ async def chat(
         logger.exception("Agent error | user=%s question=%r", user_id, original_question)
         raise HTTPException(status_code=500, detail="Something went wrong. Please try again.")
 
-    english_answer  = result["answer"]
-    clarification   = result["clarification"]
-    tools_used      = result["tools_used"]
-    rounds          = result["rounds"]
-    input_tokens    = result.get("input_tokens", 0)
-    output_tokens   = result.get("output_tokens", 0)
+    english_answer = result["answer"]
+    clarification  = result["clarification"]
+    tools_used     = result["tools_used"]
+    rounds         = result["rounds"]
+    input_tokens   = result.get("input_tokens", 0)
+    output_tokens  = result.get("output_tokens", 0)
+    cost_usd       = result.get("cost_usd", 0.0)
 
     # ------------------------------------------------------------------
     # Step 4: Translate answer back to requested language if needed
@@ -234,16 +246,14 @@ async def chat(
     append_turn(session_id, "assistant", english_answer)
 
     # ------------------------------------------------------------------
-    # Step 6: Record token usage as background task (fire-and-forget)
+    # Step 6: Record cost as background task (fire-and-forget)
     # Response is returned to user BEFORE this runs
     # ------------------------------------------------------------------
-    background_tasks.add_task(record_usage, input_tokens, output_tokens)
+    background_tasks.add_task(record_usage, input_tokens, output_tokens, cost_usd)
 
     logger.info(
-        "Chat done | user=%s lang=%s rounds=%d tokens=%d+%d=%d tools=%s",
-        user_id, lang, rounds,
-        input_tokens, output_tokens, input_tokens + output_tokens,
-        tools_used,
+        "Chat done | user=%s lang=%s rounds=%d in=%d out=%d cost=$%.6f tools=%s",
+        user_id, lang, rounds, input_tokens, output_tokens, cost_usd, tools_used,
     )
 
     return ChatResponse(
@@ -258,6 +268,7 @@ async def chat(
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             total_tokens=input_tokens + output_tokens,
+            cost_usd=cost_usd,
         ),
     )
 

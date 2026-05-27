@@ -34,6 +34,12 @@ import boto3
 from botocore.exceptions import ClientError
 
 from app.config import AWS_REGION, BEDROCK_MODEL_ID, AGENT_MAX_ROUNDS
+from app.config import (
+    PRICE_INPUT_PER_TOKEN,
+    PRICE_CACHE_CREATE_PER_TOKEN,
+    PRICE_CACHE_READ_PER_TOKEN,
+    PRICE_OUTPUT_PER_TOKEN,
+)
 from app.db import DB_SCHEMA, get_all_location_names
 from app.tools import TOOL_SCHEMAS, dispatch_tool
 
@@ -358,6 +364,7 @@ async def run_agent(
     rounds = 0
     total_input_tokens = 0
     total_output_tokens = 0
+    total_cost_usd = 0.0
 
     # ---------------------------------------------------------------------------
     # Agentic loop
@@ -384,21 +391,32 @@ async def run_agent(
         stop_reason    = raw.get("stop_reason", "")
         content_blocks = raw.get("content", [])
 
-        # Accumulate token usage from every round
+        # Accumulate token usage and cost from every round.
+        # Claude returns three separate token counts when prompt caching is active:
+        #   input_tokens                — non-cached tokens (dynamic parts)
+        #   cache_creation_input_tokens — tokens written to cache (billed at 1.25×)
+        #   cache_read_input_tokens     — tokens read from cache (billed at 0.10×)
+        # Cost is calculated per actual billing rates, not raw token counts.
         usage = raw.get("usage", {})
-        total_input_tokens  += usage.get("input_tokens", 0)
-        total_output_tokens += usage.get("output_tokens", 0)
+        inp    = usage.get("input_tokens", 0)
+        cc     = usage.get("cache_creation_input_tokens", 0)
+        cr     = usage.get("cache_read_input_tokens", 0)
+        out    = usage.get("output_tokens", 0)
 
-        # Log cache performance when available
-        cache_read    = usage.get("cache_read_input_tokens", 0)
-        cache_created = usage.get("cache_creation_input_tokens", 0)
+        round_cost = (
+            inp * PRICE_INPUT_PER_TOKEN
+            + cc  * PRICE_CACHE_CREATE_PER_TOKEN
+            + cr  * PRICE_CACHE_READ_PER_TOKEN
+            + out * PRICE_OUTPUT_PER_TOKEN
+        )
+
+        total_input_tokens  += inp + cc + cr   # total tokens processed (for info)
+        total_output_tokens += out
+        total_cost_usd      += round_cost
+
         logger.debug(
-            "stop=%s | in=%d out=%d | cache_read=%d cache_created=%d",
-            stop_reason,
-            usage.get("input_tokens", 0),
-            usage.get("output_tokens", 0),
-            cache_read,
-            cache_created,
+            "stop=%s | in=%d cc=%d cr=%d out=%d | round_cost=$%.6f total_cost=$%.6f",
+            stop_reason, inp, cc, cr, out, round_cost, total_cost_usd,
         )
 
         # ----------------------------------------------------------------
@@ -429,6 +447,7 @@ async def run_agent(
                         "rounds":        rounds,
                         "input_tokens":  total_input_tokens,
                         "output_tokens": total_output_tokens,
+                        "cost_usd":      round(total_cost_usd, 6),
                     }
 
                 raw_result = await dispatch_tool(
@@ -470,6 +489,7 @@ async def run_agent(
                 "rounds":        rounds,
                 "input_tokens":  total_input_tokens,
                 "output_tokens": total_output_tokens,
+                "cost_usd":      round(total_cost_usd, 6),
             }
 
         # ----------------------------------------------------------------
@@ -488,4 +508,5 @@ async def run_agent(
         "rounds":        rounds,
         "input_tokens":  total_input_tokens,
         "output_tokens": total_output_tokens,
+        "cost_usd":      round(total_cost_usd, 6),
     }

@@ -75,7 +75,24 @@ AGENT_MAX_ROUNDS: int = int(os.environ.get("AGENT_MAX_ROUNDS", "6"))
 SESSION_MAX_TURNS: int = int(os.environ.get("SESSION_MAX_TURNS", "20"))
 
 # ---------------------------------------------------------------------------
-# Token usage limits (global, not per-user)
+# Cost-based usage limits (global — not per user)
+# Claude Haiku 4.5 pricing on Bedrock (eu-central-1):
+#   Input tokens:              $1.00 / 1M
+#   Cache creation tokens:     $1.25 / 1M  (costs MORE to write cache)
+#   Cache read tokens:         $0.10 / 1M  (10% — the saving)
+#   Output tokens:             $5.00 / 1M
 # ---------------------------------------------------------------------------
-DAILY_TOKEN_LIMIT: int = int(os.environ.get("DAILY_TOKEN_LIMIT", "1000000"))    # 1M/day
-MONTHLY_TOKEN_LIMIT: int = int(os.environ.get("MONTHLY_TOKEN_LIMIT", "28000000"))  # 28M/month
+DAILY_COST_LIMIT_USD: float = float(os.environ.get("DAILY_COST_LIMIT_USD", "4.00"))
+MONTHLY_COST_LIMIT_USD: float = float(os.environ.get("MONTHLY_COST_LIMIT_USD", "100.00"))
+
+# Pricing constants (USD per token)
+PRICE_INPUT_PER_TOKEN: float = 1.00 / 1_000_000
+PRICE_CACHE_CREATE_PER_TOKEN: float = 1.25 / 1_000_000
+PRICE_CACHE_READ_PER_TOKEN: float = 0.10 / 1_000_000
+PRICE_OUTPUT_PER_TOKEN: float = 5.00 / 1_000_000
+
+# ---------------------------------------------------------------------------
+# Timezone for usage period keys (daily/monthly reset)
+# Use 'Europe/Berlin' for German time (CET/CEST), 'UTC' for server time
+# ---------------------------------------------------------------------------
+USAGE_TIMEZONE: str = os.environ.get("USAGE_TIMEZONE", "Europe/Berlin")
