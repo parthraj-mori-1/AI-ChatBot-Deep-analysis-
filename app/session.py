@@ -1,84 +1,128 @@
 """
 chatbot/app/session.py
 
-Redis-based conversation session storage.
-Stores full message history (user + assistant turns) for multi-turn context.
+PostgreSQL-based conversation session storage.
+Replaces Redis — reuses the existing DB engine from app.db.
+
+Table: ai_chat_history
+  - One row per message turn (user or assistant)
+  - Ordered by id (auto-increment) — preserves exact insertion order
+  - load_history fetches the last SESSION_MAX_TURNS rows for a session
+  - append_turn is a single INSERT — no read-modify-write needed
+  - delete_session removes all rows for a session_id
+  - No per-request cleanup — run a periodic job to purge old sessions:
+      DELETE FROM ai_chat_history WHERE created_at < NOW() - INTERVAL '30 days'
+
+Table is created automatically on first startup via ensure_table().
 """
-import json
+import asyncio
 import logging
 from typing import Any
 
-import redis
+from sqlalchemy import text
 
-from app.config import (
-    REDIS_HOST, REDIS_PORT, REDIS_DB,
-    REDIS_PASSWORD, REDIS_SESSION_TTL, SESSION_MAX_TURNS,
-)
+from app.db import _SessionLocal
+from app.config import SESSION_MAX_TURNS
 
 logger = logging.getLogger(__name__)
 
-_client: redis.Redis | None = None
+# ---------------------------------------------------------------------------
+# Table bootstrap
+# ---------------------------------------------------------------------------
+
+_CREATE_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS ai_chat_history (
+    id          BIGSERIAL    PRIMARY KEY,
+    session_id  TEXT         NOT NULL,
+    role        VARCHAR(10)  NOT NULL,
+    content     TEXT         NOT NULL,
+    created_at  TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_ai_chat_history_session
+    ON ai_chat_history (session_id, id);
+"""
 
 
-def _get_client() -> redis.Redis:
-    global _client
-    if _client is None:
-        _client = redis.Redis(
-            host=REDIS_HOST,
-            port=REDIS_PORT,
-            db=REDIS_DB,
-            password=REDIS_PASSWORD,
-            decode_responses=True,
-            socket_connect_timeout=5,
-            socket_timeout=5,
-        )
-    return _client
+def ensure_table() -> None:
+    """Create ai_chat_history table + index if they don't exist. Called at startup."""
+    try:
+        with _SessionLocal() as session:
+            session.execute(text(_CREATE_TABLE_SQL))
+            session.commit()
+        logger.info("ai_chat_history table ready.")
+    except Exception as exc:
+        logger.error("Failed to create ai_chat_history table: %s", exc)
 
+
+# ---------------------------------------------------------------------------
+# Core operations
+# ---------------------------------------------------------------------------
 
 def load_history(session_id: str) -> list[dict[str, Any]]:
-    """Load conversation history. Returns [] on miss or error."""
+    """
+    Load the last SESSION_MAX_TURNS turns for a session.
+    Returns list of {role, content} dicts — same shape as before.
+    Returns [] on miss or error (graceful degradation).
+    """
     try:
-        data = _get_client().get(f"chatbot:session:{session_id}")
-        return json.loads(data) if data else []
+        with _SessionLocal() as db:
+            rows = db.execute(
+                text("""
+                    SELECT role, content
+                    FROM ai_chat_history
+                    WHERE session_id = :sid
+                    ORDER BY id DESC
+                    LIMIT :limit
+                """),
+                {"sid": session_id, "limit": SESSION_MAX_TURNS},
+            ).fetchall()
+        # Rows come back newest-first (DESC), reverse to get chronological order
+        return [{"role": r[0], "content": r[1]} for r in reversed(rows)]
     except Exception as exc:
         logger.warning("Failed to load session %s: %s", session_id, exc)
         return []
 
 
-def save_history(session_id: str, history: list[dict[str, Any]]) -> None:
-    """Persist conversation history with TTL."""
-    try:
-        _get_client().setex(
-            f"chatbot:session:{session_id}",
-            REDIS_SESSION_TTL,
-            json.dumps(history),
-        )
-    except Exception as exc:
-        logger.warning("Failed to save session %s: %s", session_id, exc)
-
-
 def append_turn(session_id: str, role: str, content: str) -> None:
     """
-    Append a single turn {role, content} to the session.
-    Keeps only the last SESSION_MAX_TURNS turns.
+    Insert a single turn into ai_chat_history.
     role: 'user' | 'assistant'
+    No read-modify-write — just a plain INSERT.
     """
-    history = load_history(session_id)
-    history.append({"role": role, "content": content})
-    if len(history) > SESSION_MAX_TURNS:
-        history = history[-SESSION_MAX_TURNS:]
-    save_history(session_id, history)
+    try:
+        with _SessionLocal() as db:
+            db.execute(
+                text("""
+                    INSERT INTO ai_chat_history (session_id, role, content)
+                    VALUES (:sid, :role, :content)
+                """),
+                {"sid": session_id, "role": role, "content": content},
+            )
+            db.commit()
+    except Exception as exc:
+        logger.warning("Failed to append turn for session %s: %s", session_id, exc)
 
 
 def delete_session(session_id: str) -> None:
+    """Delete all history rows for a session (used by DELETE /chat/session/{id})."""
     try:
-        _get_client().delete(f"chatbot:session:{session_id}")
+        with _SessionLocal() as db:
+            db.execute(
+                text("DELETE FROM ai_chat_history WHERE session_id = :sid"),
+                {"sid": session_id},
+            )
+            db.commit()
+        logger.debug("Deleted session %s", session_id)
     except Exception as exc:
         logger.warning("Failed to delete session %s: %s", session_id, exc)
 
 
 def ping() -> bool:
+    """Check DB connectivity — replaces redis ping() used in health check."""
     try:
-        return _get_client().ping()
+        with _SessionLocal() as db:
+            db.execute(text("SELECT 1"))
+        return True
     except Exception:
         return False

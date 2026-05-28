@@ -23,7 +23,7 @@ from app.config import (
 )
 from app.auth import verify_token
 from app.agent import run_agent
-from app.session import load_history, append_turn, delete_session, ping as redis_ping
+from app.session import load_history, append_turn, delete_session, ping as db_ping, ensure_table as ensure_session_table
 from app.translate import translate_to_english, translate_to_language, normalize_language
 from app.usage import (
     ensure_table,
@@ -48,8 +48,7 @@ _bearer = HTTPBearer()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    redis_ok = redis_ping()
-    logger.info("Redis: %s", "OK" if redis_ok else "UNAVAILABLE (sessions disabled)")
+    ensure_session_table()
     ensure_table()
     logger.info(
         "Cost limits: $%.2f/day | $%.2f/month | timezone: %s",
@@ -115,7 +114,7 @@ class ChatResponse(BaseModel):
 
 class HealthResponse(BaseModel):
     status: str
-    redis: str
+    db: str
     version: str
     supported_languages: list[str]
     daily_cost_limit_usd: float
@@ -131,7 +130,7 @@ class HealthResponse(BaseModel):
 async def health():
     return HealthResponse(
         status="ok",
-        redis="connected" if redis_ping() else "unavailable",
+        db="connected" if db_ping() else "unavailable",
         version="2.2.0",
         supported_languages=["en", "de"],
         daily_cost_limit_usd=DAILY_COST_LIMIT_USD,

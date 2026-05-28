@@ -41,13 +41,10 @@ BEDROCK_MODEL_ID: str = os.environ.get(
 JWT_SECRET: str = os.environ.get("JWT_SECRET", "")
 
 # ---------------------------------------------------------------------------
-# Redis
+# Session
 # ---------------------------------------------------------------------------
-REDIS_HOST: str = os.environ.get("REDIS_HOST", "localhost")
-REDIS_PORT: int = int(os.environ.get("REDIS_PORT", "6379"))
-REDIS_DB: int = int(os.environ.get("REDIS_DB", "1"))
-REDIS_PASSWORD: str | None = os.environ.get("REDIS_PASSWORD") or None
-REDIS_SESSION_TTL: int = int(os.environ.get("REDIS_SESSION_TTL", "7200"))
+# Max turns kept per session in ai_chat_history (older turns are ignored on load)
+SESSION_MAX_TURNS: int = int(os.environ.get("SESSION_MAX_TURNS", "20"))
 
 # ---------------------------------------------------------------------------
 # Market price API
@@ -70,9 +67,6 @@ CORS_ORIGINS: list[str] = os.environ.get("CORS_ORIGINS", "*").split(",")
 # ---------------------------------------------------------------------------
 # Maximum tool-call rounds per request (prevents infinite loops)
 AGENT_MAX_ROUNDS: int = int(os.environ.get("AGENT_MAX_ROUNDS", "6"))
-
-# Max session turns kept in Redis
-SESSION_MAX_TURNS: int = int(os.environ.get("SESSION_MAX_TURNS", "20"))
 
 # ---------------------------------------------------------------------------
 # Cost-based usage limits (global — not per user)

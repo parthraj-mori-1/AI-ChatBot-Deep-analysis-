@@ -160,6 +160,28 @@ QUERY TIPS:
     --   market_price_eur_mwh = from get_market_price tool
 - Forward prices: calendar_prices WHERE product_type LIKE 'cal_%'
 - energy_type always uppercase: 'ELECTRICITY' or 'GAS'
+
+- CLIENT / TENANT QUERIES — IMPORTANT:
+  There is NO separate 'tenants' table available to query. Clients = tenants, identified
+  by the tenant_id column in the locations table. Always use locations to answer
+  client/tenant questions.
+
+  "How many clients do we have?"
+    SELECT COUNT(DISTINCT tenant_id) AS client_count FROM locations WHERE is_active = true
+
+  "List all clients / show client names":
+    -- tenant_id is a UUID, not a name — use it as the client identifier
+    SELECT DISTINCT tenant_id, COUNT(*) AS location_count
+    FROM locations WHERE is_active = true
+    GROUP BY tenant_id ORDER BY location_count DESC
+
+  "How many locations does [client] have?":
+    SELECT COUNT(*) AS location_count FROM locations
+    WHERE tenant_id = '<uuid>' AND is_active = true
+
+  NOTE: For non-admin users, the location filter (WHERE locations.id IN (...)) is
+  automatically injected — so COUNT(DISTINCT tenant_id) will correctly return 1
+  (the user's own tenant). This is the correct and expected result for regular users.
 """
 
 KNOWN_COLUMNS: dict[str, set[str]] = {

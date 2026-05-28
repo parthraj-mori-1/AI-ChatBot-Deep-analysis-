@@ -108,7 +108,36 @@ def validate_and_sanitize(sql: str) -> str:
 
 
 def inject_location_filter(sql: str, location_ids: list[str]) -> str:
-    """Inject location_id IN (...) filter for tenant access control."""
+    """
+    Inject a location-based filter for tenant access control.
+
+    Handles all tables that are scoped to locations:
+      - locations            → filter on locations.id
+      - consumption_data     → filter on consumption_data.location_id
+      - hedge_data           → filter on hedge_data.location_id
+      - forecasts            → filter on forecasts.location_id
+      - forecast_overrides   → filter on forecast_overrides.location_id
+      - cost_overrides       → filter on cost_overrides.location_id
+      - open_volumes         → filter on open_volumes.location_id
+
+    Priority when multiple tables are present:
+      1. If `locations` is in the query → filter on locations.id
+         (covers all joins since other tables FK into locations)
+      2. Otherwise → filter on the first location-scoped table found
+
+    Tables with no location scope (historical_market_prices, calendar_prices)
+    are market/reference data — no filter needed.
+    """
+    # Tables that carry a location_id column (filter column name)
+    LOCATION_SCOPED: dict[str, str] = {
+        "consumption_data":   "location_id",
+        "hedge_data":         "location_id",
+        "forecasts":          "location_id",
+        "forecast_overrides": "location_id",
+        "cost_overrides":     "location_id",
+        "open_volumes":       "location_id",
+    }
+
     statements = sqlglot.parse(sql, dialect="postgres")
     if not statements:
         return sql
@@ -130,20 +159,30 @@ def inject_location_filter(sql: str, location_ids: list[str]) -> str:
     for join in (stmt.args.get("joins") or []):
         _collect(join.this)
 
-    if "consumption_data" not in top_tables:
+    # Determine which column/table to filter on
+    filter_col: str | None = None
+
+    if "locations" in top_tables:
+        # Filter on locations.id — covers all joined tables via FK
+        alias = next((a for a, t in top_aliases.items() if t == "locations"), None)
+        filter_col = f"{alias}.id" if alias else "locations.id"
+    else:
+        # Find the first location-scoped table present in the query
+        for table_name, col_name in LOCATION_SCOPED.items():
+            if table_name in top_tables:
+                alias = next((a for a, t in top_aliases.items() if t == table_name), None)
+                filter_col = f"{alias}.{col_name}" if alias else f"{table_name}.{col_name}"
+                break
+
+    # No location-scoped table found — nothing to filter (e.g. market price tables)
+    if filter_col is None:
         return sql
 
     if not location_ids:
         loc_filter = exp.condition("1 = 0")
     else:
         quoted = ", ".join(f"'{lid}'" for lid in location_ids)
-        if "locations" in top_tables:
-            alias = next((a for a, t in top_aliases.items() if t == "locations"), None)
-            prefix = f"{alias}.id" if alias else "locations.id"
-        else:
-            alias = next((a for a, t in top_aliases.items() if t == "consumption_data"), None)
-            prefix = f"{alias}.location_id" if alias else "consumption_data.location_id"
-        loc_filter = exp.condition(f"{prefix} IN ({quoted})")
+        loc_filter = exp.condition(f"{filter_col} IN ({quoted})")
 
     stmt = stmt.where(loc_filter)
     return stmt.sql(dialect="postgres")
